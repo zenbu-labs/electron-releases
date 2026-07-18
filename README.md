@@ -31,11 +31,13 @@ Watch this repo (or just its issues) to get notified.
 
 ## Build runner
 
-Builds default to the `macos-15-xlarge` GitHub-hosted runner. If that runner
-is unavailable for the org, or the build doesn't fit its disk/6h limits, set
-the repo variable `MACOS_BUILD_RUNNER` to a self-hosted runner label — a
-one-time change; everything else is unaffected. The build needs a Mac with
-~120GB free disk; expect several hours for a cold build.
+Builds run on [Depot](https://depot.dev) managed macOS runners
+(`depot-macos-26`: M4, 8 cpu, 24GB ram, 400GB disk, $0.08/min billed
+per-second) via the Depot GitHub App installed on the org. GitHub-hosted
+runners can't fit this build (an Electron/Chromium compile needs ~120GB disk
+and multiple hours). To move builds elsewhere, set the repo variable
+`MACOS_BUILD_RUNNER` to any other runner label — a one-time change;
+everything else is unaffected.
 
 ## Consuming
 

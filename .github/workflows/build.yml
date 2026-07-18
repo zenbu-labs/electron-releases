@@ -18,10 +18,11 @@ concurrency:
 
 jobs:
   build:
-    # Point the repo variable MACOS_BUILD_RUNNER at a self-hosted runner label
-    # if hosted runners can't fit the build (disk/time limits).
-    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'macos-15-xlarge' }}
-    timeout-minutes: 350
+    # Depot managed runner: M4, 8 cpu / 24GB / 400GB disk, $0.08/min.
+    # Override with the repo variable MACOS_BUILD_RUNNER (e.g. a self-hosted
+    # label) without touching this file.
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
+    timeout-minutes: 600
     steps:
       - name: Checkout patch repo
         uses: actions/checkout@v4
