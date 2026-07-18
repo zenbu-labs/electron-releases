@@ -1,0 +1,74 @@
+name: build
+run-name: "build electron v${{ inputs.version }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Electron version to build (e.g. 43.1.1)"
+        required: true
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Point the repo variable MACOS_BUILD_RUNNER at a self-hosted runner label
+    # if hosted runners can't fit the build (disk/time limits).
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'macos-15-xlarge' }}
+    timeout-minutes: 350
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          repository: zenbu-labs/pixel-electron
+          path: pixel-electron
+
+      - name: Build patched electron
+        run: |
+          set -euo pipefail
+          sudo xcode-select -p || true
+          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
+          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          cd "$RUNNER_TEMP/out"
+          notes="Patched Electron v$version for the pixel terminal browser.
+
+          Patch: offscreen-rendering compositors ride a real display link, so page frame rates follow \`webContents.setFrameRate\` instead of being clamped to 60fps on input. Source of truth: https://github.com/zenbu-labs/pixel-electron
+
+          Upstream release: https://github.com/electron/electron/releases/tag/v$version"
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
+              electron-v"$version"-darwin-arm64.zip SHASUMS256.txt
+          else
+            gh release create "v$version" -R "$GITHUB_REPOSITORY" \
+              --title "electron v$version (patched)" --notes "$notes" \
+              electron-v"$version"-darwin-arm64.zip SHASUMS256.txt
+          fi
+
+      - name: Report failure loudly
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ inputs.version }}"
+          title="🚨 Build failed: electron v$version"
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version failed.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
+          fi
