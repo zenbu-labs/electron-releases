@@ -46,7 +46,9 @@ jobs:
           cd "$RUNNER_TEMP/out"
           notes="Patched Electron v$version for the pixel terminal browser.
 
-          Patch: offscreen-rendering compositors ride a real display link, so page frame rates follow \`webContents.setFrameRate\` instead of being clamped to 60fps on input. Source of truth: https://github.com/zenbu-labs/pixel-electron
+          Patches (source of truth: https://github.com/zenbu-labs/pixel-electron):
+          - macOS: offscreen-rendering compositors ride a real display link, so page frame rates follow \`webContents.setFrameRate\` instead of being clamped to 60fps on input.
+          - Linux: offscreen views keep their requested \`deviceScaleFactor\` on native Wayland instead of having it clobbered to 1.0 (blurry hidpi pages).
 
           Upstream release: https://github.com/electron/electron/releases/tag/v$version"
           if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -74,34 +76,78 @@ jobs:
           While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
           fi
 
-  mirror-linux:
-    # The patch only touches macOS offscreen compositing, so linux consumers
-    # get upstream electron verbatim. Mirroring the upstream linux zips into
-    # the same release keeps one mirror URL and one SHASUMS256.txt for every
-    # platform the terminal browser ships on.
+  build-linux:
     needs: build
+    runs-on: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
+    timeout-minutes: 600
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          repository: zenbu-labs/pixel-electron
+          path: pixel-electron
+
+      - name: Build patched electron
+        run: |
+          set -euo pipefail
+          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
+          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out"
+
+      - name: Publish into the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          cd "$RUNNER_TEMP/out"
+          # merge this asset's checksum into the release's SHASUMS256.txt
+          mv SHASUMS256.txt linux.txt
+          gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
+          grep -v "linux-x64\.zip" SHASUMS256.txt > merged.txt
+          cat linux.txt >> merged.txt
+          mv merged.txt SHASUMS256.txt
+          gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
+            electron-v"$version"-linux-x64.zip \
+            SHASUMS256.txt
+
+      - name: Report failure loudly
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ inputs.version }}"
+          title="🚨 Build failed: electron v$version (linux-x64)"
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for linux-x64 failed, so the release is missing its linux-x64 asset.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
+          fi
+
+  mirror-linux-arm64:
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Mirror upstream linux zips
+      - name: Mirror upstream linux-arm64 zip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${{ inputs.version }}"
           gh release download "v$version" -R electron/electron \
-            --pattern "electron-v$version-linux-x64.zip" \
             --pattern "electron-v$version-linux-arm64.zip" \
             --pattern "SHASUMS256.txt"
           mv SHASUMS256.txt upstream.txt
-          grep -E "electron-v$version-linux-(x64|arm64)\.zip" upstream.txt > linux.txt
+          grep -E "electron-v$version-linux-arm64\.zip" upstream.txt > linux.txt
           sha256sum -c linux.txt
           gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
-          grep -vE "linux-(x64|arm64)\.zip" SHASUMS256.txt > merged.txt
+          grep -v "linux-arm64\.zip" SHASUMS256.txt > merged.txt
           cat linux.txt >> merged.txt
           mv merged.txt SHASUMS256.txt
           gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
-            electron-v"$version"-linux-x64.zip \
             electron-v"$version"-linux-arm64.zip \
             SHASUMS256.txt
 
@@ -111,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${{ inputs.version }}"
-          title="🚨 Linux mirror failed: electron v$version"
+          title="🚨 Linux arm64 mirror failed: electron v$version"
           existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
           if [ "$existing" = "0" ]; then
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Mirroring the upstream linux zips for electron v$version failed, so the release is missing linux assets and linux installs of that version will fail.
