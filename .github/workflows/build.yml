@@ -76,8 +76,59 @@ jobs:
           While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
           fi
 
-  build-linux:
+  build-darwin-x64:
     needs: build
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
+    timeout-minutes: 600
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          repository: zenbu-labs/pixel-electron
+          path: pixel-electron
+
+      - name: Build patched electron
+        run: |
+          set -euo pipefail
+          sudo xcode-select -p || true
+          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
+          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out" darwin-x64
+
+      - name: Publish into the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          cd "$RUNNER_TEMP/out"
+          # merge this asset's checksum into the release's SHASUMS256.txt
+          mv SHASUMS256.txt intel.txt
+          gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
+          grep -v "darwin-x64\.zip" SHASUMS256.txt > merged.txt
+          cat intel.txt >> merged.txt
+          mv merged.txt SHASUMS256.txt
+          gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
+            electron-v"$version"-darwin-x64.zip \
+            SHASUMS256.txt
+
+      - name: Report failure loudly
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ inputs.version }}"
+          title="🚨 Build failed: electron v$version (darwin-x64)"
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for darwin-x64 failed, so the release is missing its darwin-x64 asset.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
+          fi
+
+  build-linux:
+    needs: build-darwin-x64
     runs-on: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
     timeout-minutes: 600
     steps:
@@ -127,7 +178,7 @@ jobs:
           fi
 
   mirror-linux-arm64:
-    needs: [build, build-linux]
+    needs: [build, build-darwin-x64, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
