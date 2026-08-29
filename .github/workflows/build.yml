@@ -188,24 +188,33 @@ jobs:
           While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
           fi
 
-  mirror-linux-arm64:
-    needs: [build, build-darwin-x64, build-linux]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs['build-linux'].result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  build-linux-arm64:
+    needs: [build, build-linux]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
+    timeout-minutes: 600
     steps:
-      - name: Mirror upstream linux-arm64 zip
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          repository: zenbu-labs/pixel-electron
+          path: pixel-electron
+
+      - name: Build patched electron
+        run: |
+          set -euo pipefail
+          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
+          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out" linux-arm64
+
+      - name: Publish into the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${{ inputs.version }}"
-          gh release download "v$version" -R electron/electron \
-            --pattern "electron-v$version-linux-arm64.zip" \
-            --pattern "SHASUMS256.txt"
-          mv SHASUMS256.txt upstream.txt
-          grep -E "electron-v$version-linux-arm64\.zip" upstream.txt > linux.txt
-          sha256sum -c linux.txt
+          cd "$RUNNER_TEMP/out"
+          # merge this asset's checksum into the release's SHASUMS256.txt
+          mv SHASUMS256.txt linux.txt
           gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
           grep -v "linux-arm64\.zip" SHASUMS256.txt > merged.txt || true
           cat linux.txt >> merged.txt
@@ -220,18 +229,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${{ inputs.version }}"
-          title="🚨 Linux arm64 mirror failed: electron v$version"
+          title="🚨 Build failed: electron v$version (linux-arm64)"
           existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
           if [ "$existing" = "0" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Mirroring the upstream linux zips for electron v$version failed, so the release is missing linux assets and linux installs of that version will fail.
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for linux-arm64 failed, so the release is missing its linux-arm64 asset.
 
           Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          Re-run the workflow (or upload the assets by hand), then close this issue."
+          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
           fi
 
   verify-manifest:
-    needs: [build, build-darwin-x64, build-linux, mirror-linux-arm64]
+    needs: [build, build-darwin-x64, build-linux, build-linux-arm64]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
