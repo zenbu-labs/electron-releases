@@ -18,10 +18,19 @@ concurrency:
 
 jobs:
   build:
-    # Depot managed runner: M4, 8 cpu / 24GB / 400GB disk, $0.08/min.
-    # Override with the repo variable MACOS_BUILD_RUNNER (e.g. a self-hosted
-    # label) without touching this file.
-    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
+          - platform: darwin-x64
+            runner: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
+          - platform: linux-x64
+            runner: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
+          - platform: linux-arm64
+            runner: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 600
     steps:
       - name: Checkout patch repo
@@ -33,17 +42,61 @@ jobs:
       - name: Build patched electron
         run: |
           set -euo pipefail
-          sudo xcode-select -p || true
+          sudo xcode-select -p 2>/dev/null || true
           export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
-          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out"
+          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" \
+            "$RUNNER_TEMP/out" "${{ matrix.platform }}"
+          mv "$RUNNER_TEMP/out/SHASUMS256.txt" \
+            "$RUNNER_TEMP/out/sha-${{ matrix.platform }}.txt"
 
-      - name: Publish release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/out/electron-v${{ inputs.version }}-${{ matrix.platform }}.zip
+            ${{ runner.temp }}/out/sha-${{ matrix.platform }}.txt
+          if-no-files-found: error
+
+      - name: Report failure loudly
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ inputs.version }}"
+          platform="${{ matrix.platform }}"
+          title="🚨 Build failed: electron v$version ($platform)"
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
+          if [ "$existing" = "0" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for $platform failed, so the release is missing its $platform asset.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
+          fi
+
+  publish:
+    # single writer for the release and SHASUMS256.txt: the build legs run in
+    # parallel and never touch the release themselves
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: out
+
+      - name: Publish whatever built
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${{ inputs.version }}"
-          cd "$RUNNER_TEMP/out"
+          cd out
+          ls *.zip >/dev/null
+          cat sha-*.txt > new.txt
           notes="Patched Electron v$version for the pixel terminal browser.
 
           Patches (source of truth: https://github.com/zenbu-labs/pixel-electron):
@@ -51,73 +104,20 @@ jobs:
           - Linux: offscreen views keep their requested \`deviceScaleFactor\` on native Wayland instead of having it clobbered to 1.0 (blurry hidpi pages).
 
           Upstream release: https://github.com/electron/electron/releases/tag/v$version"
-          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # merge this asset's checksum into the release's SHASUMS256.txt, so a
-            # re-run never resets the manifest lines other jobs already merged
-            mv SHASUMS256.txt arm64.txt
-            gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt" || true
-            touch SHASUMS256.txt
-            grep -v "darwin-arm64\.zip" SHASUMS256.txt > merged.txt || true
-            cat arm64.txt >> merged.txt
-            mv merged.txt SHASUMS256.txt
-            gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
-              electron-v"$version"-darwin-arm64.zip SHASUMS256.txt
-          else
+          if ! gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "v$version" -R "$GITHUB_REPOSITORY" \
-              --title "electron v$version (patched)" --notes "$notes" \
-              electron-v"$version"-darwin-arm64.zip SHASUMS256.txt
+              --title "electron v$version (patched)" --notes "$notes"
           fi
-
-      - name: Report failure loudly
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${{ inputs.version }}"
-          title="🚨 Build failed: electron v$version"
-          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
-          if [ "$existing" = "0" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version failed.
-
-          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-
-          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
-          fi
-
-  build-darwin-x64:
-    needs: build
-    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'depot-macos-26' }}
-    timeout-minutes: 600
-    steps:
-      - name: Checkout patch repo
-        uses: actions/checkout@v4
-        with:
-          repository: zenbu-labs/pixel-electron
-          path: pixel-electron
-
-      - name: Build patched electron
-        run: |
-          set -euo pipefail
-          sudo xcode-select -p || true
-          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
-          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out" darwin-x64
-
-      - name: Publish into the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="${{ inputs.version }}"
-          cd "$RUNNER_TEMP/out"
-          # merge this asset's checksum into the release's SHASUMS256.txt
-          mv SHASUMS256.txt intel.txt
-          gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
-          grep -v "darwin-x64\.zip" SHASUMS256.txt > merged.txt || true
-          cat intel.txt >> merged.txt
-          mv merged.txt SHASUMS256.txt
+          gh release download "v$version" -R "$GITHUB_REPOSITORY" \
+            --pattern "SHASUMS256.txt" || touch SHASUMS256.txt
+          # keep existing entries for platforms this run did not rebuild
+          while read -r _ starred; do
+            grep -v "${starred#\*}" SHASUMS256.txt > kept.txt || true
+            mv kept.txt SHASUMS256.txt
+          done < new.txt
+          cat new.txt >> SHASUMS256.txt
           gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
-            electron-v"$version"-darwin-x64.zip \
-            SHASUMS256.txt
+            *.zip SHASUMS256.txt
 
       - name: Report failure loudly
         if: failure()
@@ -125,114 +125,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${{ inputs.version }}"
-          title="🚨 Build failed: electron v$version (darwin-x64)"
+          title="🚨 Publish failed: electron v$version"
           existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
           if [ "$existing" = "0" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for darwin-x64 failed, so the release is missing its darwin-x64 asset.
-
-          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-
-          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
-          fi
-
-  build-linux:
-    # runs after build-darwin-x64 so SHASUMS merges stay serialized, but only
-    # the arm64 build gates it: a failed intel build must not block linux
-    needs: [build, build-darwin-x64]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
-    timeout-minutes: 600
-    steps:
-      - name: Checkout patch repo
-        uses: actions/checkout@v4
-        with:
-          repository: zenbu-labs/pixel-electron
-          path: pixel-electron
-
-      - name: Build patched electron
-        run: |
-          set -euo pipefail
-          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
-          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out"
-
-      - name: Publish into the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="${{ inputs.version }}"
-          cd "$RUNNER_TEMP/out"
-          # merge this asset's checksum into the release's SHASUMS256.txt
-          mv SHASUMS256.txt linux.txt
-          gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
-          grep -v "linux-x64\.zip" SHASUMS256.txt > merged.txt || true
-          cat linux.txt >> merged.txt
-          mv merged.txt SHASUMS256.txt
-          gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
-            electron-v"$version"-linux-x64.zip \
-            SHASUMS256.txt
-
-      - name: Report failure loudly
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${{ inputs.version }}"
-          title="🚨 Build failed: electron v$version (linux-x64)"
-          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
-          if [ "$existing" = "0" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for linux-x64 failed, so the release is missing its linux-x64 asset.
-
-          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-
-          While this issue is open, the sync workflow will not retry this version. Fix the cause (or re-run the workflow manually), then close this issue to re-enable automatic builds."
-          fi
-
-  build-linux-arm64:
-    needs: [build, build-linux]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ${{ vars.LINUX_BUILD_RUNNER || 'depot-ubuntu-24.04-16' }}
-    timeout-minutes: 600
-    steps:
-      - name: Checkout patch repo
-        uses: actions/checkout@v4
-        with:
-          repository: zenbu-labs/pixel-electron
-          path: pixel-electron
-
-      - name: Build patched electron
-        run: |
-          set -euo pipefail
-          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/pixel-electron-build"
-          bash pixel-electron/scripts/build.sh "${{ inputs.version }}" "$RUNNER_TEMP/out" linux-arm64
-
-      - name: Publish into the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="${{ inputs.version }}"
-          cd "$RUNNER_TEMP/out"
-          # merge this asset's checksum into the release's SHASUMS256.txt
-          mv SHASUMS256.txt linux.txt
-          gh release download "v$version" -R "$GITHUB_REPOSITORY" --pattern "SHASUMS256.txt"
-          grep -v "linux-arm64\.zip" SHASUMS256.txt > merged.txt || true
-          cat linux.txt >> merged.txt
-          mv merged.txt SHASUMS256.txt
-          gh release upload "v$version" -R "$GITHUB_REPOSITORY" --clobber \
-            electron-v"$version"-linux-arm64.zip \
-            SHASUMS256.txt
-
-      - name: Report failure loudly
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${{ inputs.version }}"
-          title="🚨 Build failed: electron v$version (linux-arm64)"
-          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq length)
-          if [ "$existing" = "0" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Build of patched electron v$version for linux-arm64 failed, so the release is missing its linux-arm64 asset.
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Publishing the built assets for electron v$version failed, so the release is missing assets that were successfully built.
 
           Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
@@ -240,8 +136,8 @@ jobs:
           fi
 
   verify-manifest:
-    needs: [build, build-darwin-x64, build-linux, build-linux-arm64]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
